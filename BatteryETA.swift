@@ -128,6 +128,26 @@ func readBool(_ value: Any?) -> Bool? {
     return nil
 }
 
+func asStringDict(_ value: Any?) -> [String: Any]? {
+    if let d = value as? [String: Any] { return d }
+    guard let d = value as? NSDictionary else { return nil }
+    var out: [String: Any] = [:]
+    for (k, v) in d {
+        if let ks = k as? String { out[ks] = v }
+    }
+    return out
+}
+
+/// Current Apple silicon SMC firmware reports top-level CurrentCapacity and
+/// MaxCapacity as a 0–100 state of charge. The milliamp-hour figures live
+/// under BatteryData. Older Macs still put mAh in the top-level keys.
+func isPercentScale(now: Int64?, max: Int64?, rawNow: Int64?, rawMax: Int64?) -> Bool {
+    guard let now, let max, max > 0, max <= 100, now >= 0, now <= max else { return false }
+    if let rawMax, rawMax > 100 { return true }
+    if let rawNow, rawNow > 100 { return true }
+    return rawNow == nil && rawMax == nil
+}
+
 func readBattery() -> Snapshot {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
@@ -158,13 +178,44 @@ func readBattery() -> Snapshot {
         )
     }
 
-    let mAh = signedInt64(dict["AppleRawCurrentCapacity"]) ?? signedInt64(dict["CurrentCapacity"])
-    let maxMAh = signedInt64(dict["AppleRawMaxCapacity"]) ?? signedInt64(dict["MaxCapacity"])
-    let design = signedInt64(dict["DesignCapacity"])
+    let batteryData = asStringDict(dict["BatteryData"]) ?? [:]
+    let sources = [dict, batteryData]
+    func field(_ key: String) -> Int64? {
+        for source in sources {
+            if let n = signedInt64(source[key]) { return n }
+        }
+        return nil
+    }
+
+    // Prefer AppleRaw* (mAh). Falling through to top-level CurrentCapacity on
+    // a percent-scale pack treats "100%" as 100 mAh and shows a few minutes left.
+    let rawNow = field("AppleRawCurrentCapacity")
+    let rawMax = field("AppleRawMaxCapacity") ?? field("FullChargeCapacity")
+    let design = field("DesignCapacity")
+    let topNow = signedInt64(dict["CurrentCapacity"])
+    let topMax = signedInt64(dict["MaxCapacity"])
+    let topIsPercent = isPercentScale(now: topNow, max: topMax, rawNow: rawNow, rawMax: rawMax)
+
+    let mAh: Int64?
+    let maxMAh: Int64?
+    if rawNow != nil || (rawMax ?? 0) > 100 {
+        mAh = rawNow
+        maxMAh = rawMax
+    } else if topIsPercent {
+        mAh = nil
+        maxMAh = nil
+    } else {
+        mAh = topNow
+        maxMAh = topMax
+    }
+
     let ma = signedInt64(dict["InstantAmperage"]) ?? signedInt64(dict["Amperage"])
     var pct: Int?
-    if let mAh, let maxMAh, maxMAh > 0 {
-        pct = Int((Double(mAh) / Double(maxMAh) * 100.0).rounded())
+    if topIsPercent, let topNow {
+        pct = Int(min(100, max(0, topNow)))
+    } else if let mAh, let maxMAh, maxMAh > 0 {
+        let ratio = Int((Double(mAh) / Double(maxMAh) * 100.0).rounded())
+        pct = min(100, max(0, ratio))
     }
     var tempC: Double?
     if let t = signedInt64(dict["Temperature"]) {
